@@ -13,6 +13,7 @@ Environment:
 import os
 import re
 import secrets
+from typing import Optional
 
 import aiohttp
 from fastapi import APIRouter, Request
@@ -23,7 +24,9 @@ import housekeeping
 router = APIRouter(prefix="/v2")
 
 _ID = r"[A-Za-z0-9._-]{1,128}"
-_FWD_REQ = ("content-type", "content-length", "x-request-id", "accept")
+# x-cf-deadline / x-cf-request-id: the evaluator's loader enforces the validator's deadline itself (it never starts,
+# or starts again after a restart, a request past it); the watchdog in jobs.py stays as the second line.
+_FWD_REQ = ("content-type", "content-length", "x-request-id", "accept", "x-cf-deadline", "x-cf-request-id")
 _FWD_RESP = ("content-type", "cache-control", "retry-after", "x-request-id",
              "x-cf-evaluator-sha256", "x-cf-evaluator-unsigned", "x-cf-v2-allow-unsigned",
              "x-cf-phase", "x-cf-scope-backend", "allow")
@@ -47,11 +50,13 @@ async def _body(request: Request):
         yield chunk
 
 
-async def _forward(request: Request, method: str, upstream_path: str, upload=False):
+async def _forward(request: Request, method: str, upstream_path: str, upload=False, deadline: Optional[str] = None):
     base, _, t_conn, t_read, t_up = _cfg()
     if not base:
         return _err(503, "V2_NOT_CONFIGURED", "The v2 evaluator is not enabled on this server.")
-    headers = {k: v for k, v in request.headers.items() if k.lower() in _FWD_REQ}
+    headers = {k: v for k, v in request.headers.items() if k.lower() in _FWD_REQ and k.lower() != "x-cf-deadline"}
+    if deadline:
+        headers["X-CF-Deadline"] = deadline         # checked and bounded (jobs.forwardable_deadline), never raw
     headers.setdefault("X-Request-ID", secrets.token_hex(8))
     data = None
     if upload:
@@ -125,11 +130,12 @@ async def get_evaluator(sha: str, request: Request):
 @router.post("/evaluate")
 async def evaluate(request: Request):
     await housekeeping.wait_if_pruning()
-    response = await _forward(request, "POST", "/evaluate", upload=True)
+    import jobs
+    response = await _forward(request, "POST", "/evaluate", upload=True,
+                              deadline=jobs.forwardable_deadline(request.headers.get("x-cf-deadline")))
     # the validator's deadline for this evaluation (jobs.py), once the evaluator accepted it under the same ID
     rid = request.headers.get("x-cf-request-id")
     if response.status_code in (200, 202) and rid and response.headers.get("x-request-id") == rid:
-        import jobs
         jobs.note_deadline(rid, request.headers.get("x-cf-deadline"))
     return response
 

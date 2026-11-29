@@ -10,6 +10,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import main  # noqa: E402
 
 SEEN = []
+HEADERS = []          # request headers the fake upstream received on POST
 RAW = b'{"b": 1,  "a":[1, 2],\n"u":"\xc3\xa9"}\n'   # deliberately odd formatting: must survive byte-for-byte
 
 
@@ -37,6 +38,7 @@ class Fake(BaseHTTPRequestHandler):
         if n < 0 or self.headers.get("Transfer-Encoding"):
             return self._send(411, b'{"error":"CONTENT_LENGTH_REQUIRED"}')
         body = self.rfile.read(n)
+        HEADERS.append({k.lower(): v for k, v in self.headers.items()})
         SEEN.append(("POST", self.path, hashlib.sha256(body).hexdigest(), n, self.headers.get("Content-Type")))
         if self.path == "/evaluate":
             if b"mismatch" in body[:4096]: return self._send(409, b'{"error":"EVALUATOR_MISMATCH"}')
@@ -190,6 +192,34 @@ def test_a_deadline_is_kept_only_for_an_accepted_evaluation_under_the_same_id(cl
     client.post("/v2/evaluate", files={"design_zip": ("d.zip", b"x")}, data={"request_id": "r1"},
                 headers={"X-CF-Request-Id": "r1", "X-CF-Deadline": str(time.time() + 6 * 86400)})
     assert jobs.store().data["r1"]["deadline"] < time.time() + 86500        # never beyond the 24 h bound
+
+
+def test_the_deadline_reaches_the_evaluator(client):
+    """Quest 3 end-to-end test (29 Nov 2026): the evaluator was never told the validator's deadline, so after a
+    restart past it the evaluator ran the abandoned design again until the watchdog's cancel got through. The
+    loader takes X-CF-Deadline with X-CF-Request-Id natively (a request past it is never started again)."""
+    import time
+    HEADERS.clear()
+    client.post("/v2/evaluate", files={"design_zip": ("d.zip", b"x")}, data={"request_id": "r1"},
+                headers={"X-CF-Request-Id": "r1", "X-CF-Deadline": "%d" % (time.time() + 3600), "X-Other": "dropped"})
+    sent = HEADERS[-1]
+    assert abs(float(sent["x-cf-deadline"]) - (time.time() + 3600)) < 5 and sent["x-cf-request-id"] == "r1"
+    assert "x-other" not in sent
+
+
+def test_only_a_sane_deadline_is_passed_on(client):
+    """Pen test (1.0.7): the loader refuses with 400 INVALID_DEADLINE a deadline more than 7 days ahead or not plain
+    decimal, which would fail every evaluation; the gateway passes on only a checked one, bounded at 24 h."""
+    import time
+    for bad in ("1e10", "nan", "inf", "-5", "abc", str(time.time() + 8 * 86400), str(time.time() - 3 * 86400)):
+        HEADERS.clear()
+        client.post("/v2/evaluate", files={"design_zip": ("d.zip", b"x")}, data={"request_id": "r1"},
+                    headers={"X-CF-Request-Id": "r1", "X-CF-Deadline": bad})
+        assert "x-cf-deadline" not in HEADERS[-1], bad
+    HEADERS.clear()
+    client.post("/v2/evaluate", files={"design_zip": ("d.zip", b"x")}, data={"request_id": "r1"},
+                headers={"X-CF-Request-Id": "r1", "X-CF-Deadline": str(time.time() + 3 * 86400)})
+    assert float(HEADERS[-1]["x-cf-deadline"]) < time.time() + 86500          # 66 h asked: bounded at 24 h
 
 
 def test_cancel_and_jobs_need_the_admin_token_when_set(client, monkeypatch):

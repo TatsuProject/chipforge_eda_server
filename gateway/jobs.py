@@ -35,6 +35,7 @@ import os
 import re
 import sqlite3
 import struct
+import math
 import time
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
@@ -115,6 +116,30 @@ def store() -> Store:
     return _store
 
 
+def _num(x) -> Optional[float]:
+    """A finite positive number from the loader's database, else None (one odd value must not stop the watchdog)."""
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    return v if math.isfinite(v) and v > 0 else None
+
+
+def forwardable_deadline(deadline: Optional[str]) -> Optional[str]:
+    """The X-CF-Deadline passed on to the evaluator: the validator's value under the same rules as note_deadline (a
+    number between a day ago and 7 days ahead, bounded at CF_V2_MAX_DEADLINE_SECONDS), or None (not passed on; the
+    watchdog decides as before). The loader refuses with 400 INVALID_DEADLINE anything that is not plain decimal
+    seconds within 7 days, so a raw value could make every evaluation fail (pen test, 1.0.7)."""
+    try:
+        dl = float(deadline) if deadline else None
+    except ValueError:
+        return None
+    now = time.time()
+    if dl is None or not math.isfinite(dl) or not (now - 86400 < dl < now + 7 * 86400):
+        return None
+    return str(int(min(dl, now + _env_float("CF_V2_MAX_DEADLINE_SECONDS", 86400))))   # whole seconds, as validators send
+
+
 def note_deadline(rid: Optional[str], deadline: Optional[str]) -> None:
     """From POST /v2/evaluate's X-CF-Request-Id / X-CF-Deadline headers (validators 1.0.8+). Called only once the
     evaluator accepted the request under that same ID (so no request can set another one's deadline). The deadline
@@ -146,11 +171,15 @@ class RealBackend:
             return []
         db = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=10)
         try:
-            rows = db.execute("SELECT request_id, phase, created FROM jobs WHERE phase NOT IN "
-                              "('done','failed','cancelled','error') ORDER BY created").fetchall()
+            try:        # loader 2.0.6+: `started` is when the evaluator began it (a Quest 3 run stays phase "queued")
+                rows = db.execute("SELECT request_id, phase, created, started FROM jobs WHERE phase NOT IN "
+                                  "('done','failed','cancelled','error') ORDER BY created").fetchall()
+            except sqlite3.OperationalError:
+                rows = [r + (None,) for r in db.execute("SELECT request_id, phase, created FROM jobs WHERE phase NOT IN "
+                                                         "('done','failed','cancelled','error') ORDER BY created")]
         finally:
             db.close()
-        return [{"request_id": r[0], "phase": r[1], "created": float(r[2] or 0)} for r in rows]
+        return [{"request_id": r[0], "phase": r[1], "created": float(r[2] or 0), "started": _num(r[3])} for r in rows]
 
     async def cancel(self, rid: str, reason: str) -> dict:
         return await docker_exec(["cf-cancel", "--reason", reason, "--", rid])
@@ -269,8 +298,8 @@ async def watch_once(now_fn: Callable[[], float] = time.time) -> List[str]:
         for j in jobs:
             rec = st.get(j["request_id"])
             rec["seen"] = now
-            if j["phase"] == "running" and not rec.get("started_at"):
-                rec["started_at"] = now
+            if (j["phase"] == "running" or j.get("started")) and not rec.get("started_at"):
+                rec["started_at"] = j.get("started") or now
         st.save(keep={j["request_id"] for j in jobs})
         last_pass = _iso(now)
         if not enabled():

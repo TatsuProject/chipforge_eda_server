@@ -302,3 +302,21 @@ def test_the_kill_switch_needs_the_token_when_set(mock, monkeypatch):
     monkeypatch.setenv("V2_ADMIN_TOKEN", "s3cret")
     assert mock.post("/v2/cancel-all").status_code == 401
     assert mock.post("/v2/cancel-all", headers={"Authorization": "Bearer s3cret"}).status_code == 200
+
+
+def test_a_quest3_run_counts_as_started(root):
+    """Quest 3 end-to-end test (29 Nov 2026): loader 2.0.6 keeps a quest-engine run in phase "queued" but records
+    when it started; /v2/jobs reports that start (a restarted validator reads it to tell a late start from a slow
+    design). Older loader tables without `started` keep working (the other tests)."""
+    db = sqlite3.connect(root / "loader" / "http.sqlite")
+    db.executescript("DROP TABLE jobs; CREATE TABLE jobs (request_id TEXT, sha TEXT, phase TEXT, created REAL, "
+                     "forwarded INTEGER, started REAL);")
+    now = time.time()
+    db.execute("INSERT INTO jobs VALUES (?,?,?,?,?,?)", ("q3-run", "a" * 64, "queued", now - 600, 1, now - 590))
+    db.execute("INSERT INTO jobs VALUES (?,?,?,?,?,?)", ("waiting", "a" * 64, "queued", now - 60, 1, None))
+    db.execute("INSERT INTO jobs VALUES (?,?,?,?,?,?)", ("odd", "a" * 64, "queued", now - 30, 1, "garbage"))
+    db.commit(); db.close()
+    run(jobs.watch_once())
+    st = jobs.store()
+    assert st.data["q3-run"]["started_at"] == pytest.approx(now - 590)
+    assert not st.data["waiting"].get("started_at") and not st.data["odd"].get("started_at")

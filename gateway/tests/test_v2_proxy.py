@@ -228,3 +228,85 @@ def test_cancel_and_jobs_need_the_admin_token_when_set(client, monkeypatch):
     assert client.post("/v2/cancel/r1").status_code == 401
     assert client.post("/v2/cancel/r1", headers={"Authorization": "Bearer wrong"}).status_code == 401
     assert client.get("/v2/jobs", headers={"Authorization": "Bearer s3cret"}).status_code == 200
+
+
+# ------------------------------------------------------------------ pen test (EDA server 1.0.8): the token guards all of /v2
+V2_ROUTES = [("POST", "/v2/evaluate"), ("GET", "/v2/status/done"), ("GET", "/v2/jobs"), ("POST", "/v2/cancel/r1"),
+             ("POST", "/v2/cancel-all"), ("GET", "/v2/evaluator"), ("GET", "/v2/evaluator/" + "a" * 64),
+             ("POST", "/v2/evaluator")]
+
+
+def test_with_a_token_every_v2_route_but_health_needs_it(client, monkeypatch):
+    monkeypatch.setenv("V2_ADMIN_TOKEN", "s3cret")
+    for method, path in V2_ROUTES:
+        for auth in (None, "Bearer wrong", "s3cret", "Bearer s3cret ", "bearer s3cret"):
+            r = client.request(method, path, headers={"Authorization": auth} if auth else {},
+                               files={"design_zip": ("d.zip", b"x")} if method == "POST" else None)
+            assert r.status_code == 401 and r.json()["error"] == "ADMIN_TOKEN_REQUIRED", (method, path, auth)
+    assert SEEN == []                                  # nothing refused ever reached the evaluator
+    assert client.get("/v2/health").status_code == 503          # open (the fake evaluator says not ready)
+    assert client.get("/health").status_code == 200
+    ok = {"Authorization": "Bearer s3cret"}
+    assert client.get("/v2/status/done", headers=ok).status_code == 200
+    r = client.post("/v2/evaluate", files={"design_zip": ("d.zip", b"x")}, data={"request_id": "r1"}, headers=ok)
+    assert r.status_code == 202
+
+
+def test_without_a_token_v2_stays_open_and_the_start_warns(client, monkeypatch):
+    assert client.get("/v2/status/done").status_code == 200
+    assert client.get("/v2/jobs").status_code == 200
+    warning = main.token_warning()
+    assert "V2_ADMIN_TOKEN is not set" in warning and "openssl rand -hex 32" in warning and "EDA_ADMIN_TOKEN" in warning
+    monkeypatch.setenv("V2_ADMIN_TOKEN", "s3cret")
+    assert main.token_warning() is None
+
+
+class FakeBackend:
+    def __init__(self, n, digest=None):
+        self.jobs = [{"request_id": f"j{i}", "phase": "queued", "created": 1.0} for i in range(n)]
+        self.digest = digest
+
+    def unfinished(self):
+        return self.jobs
+
+    def design_hash(self, rid):
+        return self.digest
+
+
+def test_unfinished_jobs_are_capped(client, monkeypatch):
+    import jobs
+    monkeypatch.setattr(jobs, "_backend", FakeBackend(4))
+    monkeypatch.delenv("CF_V2_MAX_UNFINISHED_JOBS", raising=False)
+    send = lambda rid: client.post("/v2/evaluate", files={"design_zip": ("d.zip", b"x")}, data={"request_id": rid},
+                                   headers={"X-CF-Request-Id": rid})
+    r = send("new")
+    assert r.status_code == 429 and r.json()["error"]["code"] == "TOO_MANY_UNFINISHED_JOBS"
+    assert r.headers["retry-after"] and SEEN == []           # refused before the upload reached the evaluator
+    assert send("j2").status_code == 202                     # one the evaluator already holds is not new
+    monkeypatch.setenv("CF_V2_MAX_UNFINISHED_JOBS", "5")
+    assert send("new").status_code == 202
+    monkeypatch.setattr(jobs, "_backend", FakeBackend(3))
+    monkeypatch.delenv("CF_V2_MAX_UNFINISHED_JOBS")
+    assert send("other").status_code == 202 and jobs._uploads_in_flight == 0
+
+
+def test_the_design_hash_is_named(client, monkeypatch):
+    import jobs
+    monkeypatch.setattr(jobs, "_backend", FakeBackend(0, "cd" * 32))
+    assert client.get("/v2/status/done").headers["x-cf-design-sha256"] == "cd" * 32
+    assert client.get("/v2/status/busy").headers["x-cf-design-sha256"] == "cd" * 32
+    r = client.post("/v2/evaluate", files={"design_zip": ("d.zip", b"x")}, data={"request_id": "r1"})
+    assert r.headers["x-cf-design-sha256"] == "cd" * 32
+    monkeypatch.setattr(jobs, "_backend", FakeBackend(0, None))
+    assert "x-cf-design-sha256" not in client.get("/v2/status/done").headers
+
+
+def test_the_real_backend_reads_the_design_hash(tmp_path, monkeypatch):
+    import sqlite3, jobs
+    (tmp_path / "loader").mkdir()
+    db = sqlite3.connect(tmp_path / "loader" / "http.sqlite")
+    db.execute("CREATE TABLE jobs (request_id TEXT, design_hash TEXT)")
+    db.execute("INSERT INTO jobs VALUES ('r1', ?)", ("ef" * 32,))
+    db.commit(); db.close()
+    monkeypatch.setenv("CF_V2_ROOT", str(tmp_path))
+    assert jobs.RealBackend().design_hash("r1") == "ef" * 32 and jobs.RealBackend().design_hash("r2") is None

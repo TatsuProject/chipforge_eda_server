@@ -7,7 +7,7 @@ the service's /status/<id> to the public /v2/status/<id>.
 
 Environment:
   V2_SERVICE_URL   base URL of the v2 service. Empty = v2 not configured (503 on every /v2 route).
-  V2_ADMIN_TOKEN   if set, POST /v2/evaluator requires `Authorization: Bearer <token>`.
+  V2_ADMIN_TOKEN   if set, every /v2/* route but /v2/health requires `Authorization: Bearer <token>` (main.py)
   V2_CONNECT_TIMEOUT_S (5), V2_READ_TIMEOUT_S (60, plain requests), V2_UPLOAD_TIMEOUT_S (900, uploads)
 """
 import os
@@ -83,13 +83,6 @@ async def _forward(request: Request, method: str, upstream_path: str, upload=Fal
         raise
 
 
-def _check_admin(request: Request):
-    tok = os.environ.get("V2_ADMIN_TOKEN", "")
-    if tok and not secrets.compare_digest(request.headers.get("authorization", ""), "Bearer " + tok):
-        return _err(401, "ADMIN_TOKEN_REQUIRED", "Installing an evaluator requires the admin token.")
-    return None
-
-
 async def active_evaluator():
     """The evaluator the service runs (its /health), None if none, False if the service is unreachable."""
     base, _, t_conn, t_read, _ = _cfg()
@@ -107,9 +100,6 @@ async def active_evaluator():
 
 @router.post("/evaluator")
 async def install_evaluator(request: Request):
-    refused = _check_admin(request)
-    if refused:
-        return refused
     # an install's preflight checks free disk: delete old evaluator versions first (housekeeping.py)
     await housekeeping.prune("before installing an evaluator", await active_evaluator())
     return await _forward(request, "POST", "/evaluator", upload=True)
@@ -131,20 +121,38 @@ async def get_evaluator(sha: str, request: Request):
 async def evaluate(request: Request):
     await housekeeping.wait_if_pruning()
     import jobs
-    response = await _forward(request, "POST", "/evaluate", upload=True,
-                              deadline=jobs.forwardable_deadline(request.headers.get("x-cf-deadline")))
-    # the validator's deadline for this evaluation (jobs.py), once the evaluator accepted it under the same ID
     rid = request.headers.get("x-cf-request-id")
-    if response.status_code in (200, 202) and rid and response.headers.get("x-request-id") == rid:
+    async with jobs.Admission(rid) as refused:      # at most CF_V2_MAX_UNFINISHED_JOBS unfinished (jobs.py)
+        if refused is not None:
+            return refused
+        response = await _forward(request, "POST", "/evaluate", upload=True,
+                                  deadline=jobs.forwardable_deadline(request.headers.get("x-cf-deadline")))
+    # the validator's deadline for this evaluation (jobs.py), once the evaluator accepted it under the same ID
+    accepted = response.headers.get("x-request-id")
+    if response.status_code in (200, 202) and rid and accepted == rid:
         jobs.note_deadline(rid, request.headers.get("x-cf-deadline"))
+    if response.status_code in (200, 202) and accepted:
+        await _name_design(response, accepted)
     return response
+
+
+async def _name_design(response, rid: str) -> None:
+    """X-CF-Design-Sha256: the sha256 of the bytes the evaluator holds under this request ID (the loader's record),
+    so a validator never takes a result for a design it did not send (EDA server 1.0.8, pen test)."""
+    import jobs
+    digest = await jobs.design_hash(rid)
+    if digest:
+        response.headers["X-CF-Design-Sha256"] = digest
 
 
 @router.get("/status/{request_id}")
 async def status(request_id: str, request: Request):
     if not re.fullmatch(_ID, request_id):
         return _err(404, "NOT_FOUND", "Unknown request id.")
-    return await _forward(request, "GET", "/status/" + request_id)
+    response = await _forward(request, "GET", "/status/" + request_id)
+    if response.status_code in (200, 202):
+        await _name_design(response, request_id)
+    return response
 
 
 @router.get("/health")

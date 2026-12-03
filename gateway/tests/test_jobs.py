@@ -46,13 +46,13 @@ def job(root, rid, phase, created):
 
 @pytest.fixture
 def docker(monkeypatch):
-    """cf-cancel as the evaluator would answer it."""
+    """The loader's POST /cancel/<id> as the evaluator would answer it (recorded as cf-cancel's arguments)."""
     calls = []
 
-    async def fake_exec(cmd, timeout=600):
-        calls.append(cmd)
-        return {"exit": 0, "output": json.dumps({"request_id": cmd[1], "cancelled": True})}
-    monkeypatch.setattr(jobs, "docker_exec", fake_exec)
+    async def fake_cancel(rid, reason, timeout=660):
+        calls.append(["cf-cancel", "--reason", reason, "--", rid])
+        return {"exit": 0, "output": json.dumps({"request_id": rid, "cancelled": True})}
+    monkeypatch.setattr(jobs, "loader_cancel", fake_cancel)
     return calls
 
 
@@ -157,10 +157,10 @@ def test_switched_off(root, docker, monkeypatch):
 def test_a_failed_cancel_is_retried_later(root, monkeypatch):
     calls = []
 
-    async def failing(cmd, timeout=600):
-        calls.append(cmd)
-        return {"exit": None, "output": "the v2-evaluator container was not found"}
-    monkeypatch.setattr(jobs, "docker_exec", failing)
+    async def failing(rid, reason, timeout=660):
+        calls.append(rid)
+        return {"exit": None, "output": "the evaluator's loader is not reachable"}
+    monkeypatch.setattr(jobs, "loader_cancel", failing)
     now = time.time()
     job(root, "old", "running", now - 25 * H)
     assert run(jobs.watch_once()) == [] and len(calls) == 1
@@ -175,57 +175,49 @@ def test_bad_deadline_headers_are_ignored(root):
     assert jobs.store().data == {}
 
 
-# ------------------------------------------------------------------ Docker: the real exec protocol, on a fake socket
-def test_cf_cancel_runs_in_the_evaluator_container(tmp_path, monkeypatch):
+# ------------------------------------------------------------------ the loader's HTTP cancel (no Docker socket)
+def test_cancel_goes_to_the_loaders_http_cancel(tmp_path, monkeypatch):
+    """EDA server 1.0.8: the gateway cancels through the loader's POST /cancel/<id> (with the token), not docker exec;
+    200 -> cancelled, 404 unknown request -> exit 3, anything else -> failed (retried), no answer -> None."""
     from aiohttp import web
-    sock = str(tmp_path / "docker.sock")
-    seen = {}
+    seen = []
 
-    async def own(request):                                    # the gateway's own container -> compose project
-        return web.json_response({"Config": {"Labels": {"com.docker.compose.project": "chipforge_eda_server"}}})
-
-    async def containers(request):
-        seen["filters"] = json.loads(request.query["filters"])
-        return web.json_response([{"Id": "evaluator123"}])
-
-    async def create(request):
-        seen["container"] = request.match_info["cid"]
-        seen["cmd"] = (await request.json())["Cmd"]
-        return web.json_response({"Id": "exec9"}, status=201)
-
-    async def start(request):
-        out = json.dumps({"cancelled": True}).encode()
-        return web.Response(body=struct.pack(">BxxxI", 1, len(out)) + out)
-
-    async def inspect(request):
-        return web.json_response({"ExitCode": 0})
+    async def cancel(request):
+        seen.append((request.match_info["rid"], request.headers.get("X-CF-Reason"),
+                     request.headers.get("Authorization"), await request.read()))
+        rid = request.match_info["rid"]
+        if rid == "unknown":
+            return web.json_response({"error": {"code": "NOT_FOUND", "message": "Unknown request ID."}}, status=404)
+        if rid == "stuck":
+            return web.json_response({"error": {"code": "CANCEL_FAILED"}}, status=502)
+        return web.json_response({"request_id": rid, "cancelled": True})
 
     async def scenario():
         app = web.Application()
-        app.router.add_get("/containers/gw/json", own)
-        app.router.add_get("/containers/json", containers)
-        app.router.add_post("/containers/{cid}/exec", create)
-        app.router.add_post("/exec/exec9/start", start)
-        app.router.add_get("/exec/exec9/json", inspect)
+        app.router.add_post("/cancel/{rid}", cancel)
         runner = web.AppRunner(app); await runner.setup()
-        site = web.UnixSite(runner, sock); await site.start()
+        site = web.TCPSite(runner, "127.0.0.1", 0); await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+        monkeypatch.setenv("V2_SERVICE_URL", f"http://127.0.0.1:{port}")
         try:
-            return await jobs.docker_exec(["cf-cancel", "rid1", "--reason", "test"])
+            return [await jobs.loader_cancel(rid, "deadline passed \u2013 gone") for rid in ("r1", "unknown", "stuck")]
         finally:
             await runner.cleanup()
-    monkeypatch.setattr(jobs, "DOCKER_SOCK", sock)
-    monkeypatch.setenv("HOSTNAME", "gw")
-    monkeypatch.delenv("CF_V2_EVALUATOR_CONTAINER", raising=False)
-    out = run(scenario())
-    assert out == {"exit": 0, "output": '{"cancelled": true}'}
-    assert seen["container"] == "evaluator123" and seen["cmd"] == ["cf-cancel", "rid1", "--reason", "test"]
-    assert set(seen["filters"]["label"]) == {"com.docker.compose.service=v2-evaluator",
-                                             "com.docker.compose.project=chipforge_eda_server"}
+    monkeypatch.setenv("V2_ADMIN_TOKEN", "s3cret")
+    ok, unknown, stuck = run(scenario())
+    assert ok["exit"] == 0 and unknown["exit"] == 3 and stuck["exit"] == 1
+    assert seen[0] == ("r1", "deadline passed ? gone", "Bearer s3cret", b"")
+    monkeypatch.setenv("V2_SERVICE_URL", "http://127.0.0.1:1")                 # nothing listens
+    assert run(jobs.loader_cancel("r1", "x", timeout=5))["exit"] is None
 
 
-def test_no_docker_socket(monkeypatch, tmp_path):
-    monkeypatch.setattr(jobs, "DOCKER_SOCK", str(tmp_path / "none.sock"))
-    assert run(jobs.docker_exec(["cf-cancel", "x"]))["exit"] is None
+def test_the_gateway_needs_no_docker_socket():
+    import yaml
+    compose = yaml.safe_load((Path(__file__).resolve().parents[2] / "docker-compose.yml").read_text())
+    gw = compose["services"]["eda-gateway"]
+    assert not any("docker.sock" in str(v) for v in gw.get("volumes") or [])
+    assert "V2_ADMIN_TOKEN=${V2_ADMIN_TOKEN:-}" in compose["services"]["v2-evaluator"]["environment"]
+    assert not hasattr(jobs, "docker_exec")
 
 
 # ------------------------------------------------------------------ the mock: one evaluation at a time, cancellable
@@ -320,3 +312,14 @@ def test_a_quest3_run_counts_as_started(root):
     st = jobs.store()
     assert st.data["q3-run"]["started_at"] == pytest.approx(now - 590)
     assert not st.data["waiting"].get("started_at") and not st.data["odd"].get("started_at")
+
+
+def test_the_mock_caps_unfinished_jobs_too(mock, monkeypatch):
+    monkeypatch.setenv("CF_V2_MAX_UNFINISHED_JOBS", "2")
+    assert send(mock, "c1", "a").status_code == 202 and send(mock, "c2", "b").status_code == 202
+    r = send(mock, "c3", "c")
+    assert r.status_code == 429 and r.json()["error"]["code"] == "TOO_MANY_UNFINISHED_JOBS"
+    assert send(mock, "c2", "b").status_code == 202                          # re-sent: not new
+    assert mock.get("/v2/status/c1").headers["X-CF-Design-Sha256"] == __import__("hashlib").sha256(_zip("a")).hexdigest()
+    mock.post("/v2/cancel/c1")
+    assert send(mock, "c3", "c").status_code == 202

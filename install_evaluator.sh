@@ -27,7 +27,7 @@ TOKEN=$(env_value V2_ADMIN_TOKEN)
 [ -z "$TOKEN" ] || AUTH=(-H "Authorization: Bearer $TOKEN")
 
 SHA=$(sha256sum "$ZIP" | cut -d' ' -f1)
-phase() { curl -sS "$URL/v2/evaluator/$SHA" 2>/dev/null | python3 -c 'import json,sys
+phase() { curl -sS "${AUTH[@]}" "$URL/v2/evaluator/$SHA" 2>/dev/null | python3 -c 'import json,sys
 try: print(json.load(sys.stdin).get("phase") or "")
 except Exception: print("")'; }
 
@@ -50,7 +50,7 @@ while [ $SECONDS -lt $deadline ]; do
     ready) echo "Evaluator ready: $SHA"; exit 0 ;;
     failed)
       echo "evaluator: install failed. Details: curl -sS $URL/v2/health (install_failures names the log)" >&2
-      curl -sS "$URL/v2/evaluator/$SHA" >&2; echo >&2
+      curl -sS "${AUTH[@]}" "$URL/v2/evaluator/$SHA" >&2; echo >&2
       exit 1 ;;
   esac
   sleep 10

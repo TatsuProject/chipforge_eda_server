@@ -7,9 +7,16 @@ Routes:
   /v2/jobs, /v2/cancel/<id>   unfinished evaluations; cancel one (jobs.py: abandoned ones are cancelled automatically)
   /evaluate      the retired npu-v1 route: 410 Gone, with a pointer to /v2/evaluate
 
+V2_ADMIN_TOKEN: when set, every /v2/* route but GET /v2/health needs `Authorization: Bearer <token>` (evaluate,
+status, jobs, cancel, evaluator installs): validators send EDA_ADMIN_TOKEN, which must be the same value. Without it
+anyone who can reach port 8080 could queue jobs, read or cancel evaluations (pen test, EDA server 1.0.8). Empty =
+open, as before, with a warning at start.
+
 npu-v1 has ended; its simulation and synthesis services are no longer part of this server.
 """
 import asyncio
+import os
+import secrets
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
@@ -28,6 +35,58 @@ if v2_mock.enabled():             # TESTING ONLY: EDA_MOCK_FILE answers /v2/* it
 else:
     app.include_router(_v2_router)   # /v2/* pass-through; 503 unless V2_SERVICE_URL is set
 app.include_router(jobs.router)       # /v2/jobs, /v2/cancel/<id>: abandoned evaluations are cancelled (jobs.py)
+
+OPEN_V2 = ("/v2/health",)            # the validators' pre-flight check and health reports: never needs the token
+
+
+def token_refused(path: str, authorization: bytes):
+    """401 unless the request carries V2_ADMIN_TOKEN (compared in constant time), for every /v2/* path but /v2/health.
+    None when it may go on (also when no token is configured)."""
+    if not (path == "/v2" or path.startswith("/v2/")) or path in OPEN_V2:
+        return None
+    token = os.environ.get("V2_ADMIN_TOKEN", "")
+    if not token:
+        return None
+    if secrets.compare_digest(authorization, ("Bearer " + token).encode()):
+        return None
+    return JSONResponse({"error": "ADMIN_TOKEN_REQUIRED",
+                         "message": "This EDA server needs its token: send `Authorization: Bearer <V2_ADMIN_TOKEN>` "
+                                    "(validators: EDA_ADMIN_TOKEN in .env, the same value)."},
+                        status_code=401, headers={"Cache-Control": "no-store", "WWW-Authenticate": "Bearer"})
+
+
+def token_warning():
+    """The loud start-up warning when no V2_ADMIN_TOKEN is set (the gateway still works, open, as before 1.0.8)."""
+    if os.environ.get("V2_ADMIN_TOKEN", ""):
+        return None
+    bar = "[gateway] " + "!" * 100
+    return "\n".join([bar,
+                      "[gateway] WARNING: V2_ADMIN_TOKEN is not set: anyone who can reach this port can queue evaluations "
+                      "(ahead of your validator's), read their results and cancel them.",
+                      "[gateway] Generate one with `openssl rand -hex 32`, put it in .env as V2_ADMIN_TOKEN=<token> and "
+                      "the SAME value as EDA_ADMIN_TOKEN in the validator's .env; then `make start` here and restart "
+                      "the validator.",
+                      bar])
+
+
+class V2Token:
+    """Plain ASGI middleware (uploads stream through untouched): checks the token before any route runs, so a
+    refused request's body is never read."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http":
+            auth = next((v for k, v in scope.get("headers") or [] if k == b"authorization"), b"")
+            refused = token_refused(scope.get("path", ""), auth)
+            if refused is not None:
+                await refused(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
+app.add_middleware(V2Token)
 
 
 @app.get("/health")
@@ -61,6 +120,9 @@ async def _sweep_loop():
 @app.on_event("startup")
 async def _start_cleanup():
     print(f"[gateway] EDA server {housekeeping.VERSION}", flush=True)
+    warning = token_warning()
+    if warning:
+        print(warning, flush=True)
     if not v2_mock.enabled():
         app.state.cleanup = asyncio.create_task(_cleanup_loop())
         app.state.sweep = asyncio.create_task(_sweep_loop())

@@ -253,6 +253,10 @@ class MockBackend:
         return [{"request_id": j["request_id"], "phase": p, "created": j["created"]}
                 for j in list(_jobs.values()) for p in [_phase(j)] if p != "done"]
 
+    def design_hash(self, rid: str):
+        job = _jobs.get(rid)
+        return job["digest"] if job else None
+
     async def cancel(self, rid: str, reason: str) -> dict:
         job = _jobs.get(rid)
         if job is None:
@@ -276,7 +280,8 @@ def _job_response(job: dict, accepted: bool = False) -> JSONResponse:
     """accepted=True: a new job, which (like the real server) always gets 202 first."""
     phase = _phase(job)
     headers = {"X-Request-ID": job["request_id"], "X-CF-Evaluator-Sha256": job["evaluator"],
-               "Location": "/v2/status/" + job["request_id"], "Cache-Control": "no-store", "X-CF-Phase": phase}
+               "Location": "/v2/status/" + job["request_id"], "Cache-Control": "no-store", "X-CF-Phase": phase,
+               "X-CF-Design-Sha256": job["digest"]}
     if not accepted and phase == "done":
         if job["result"] is None:
             job["result"] = _result(job)
@@ -339,10 +344,7 @@ async def health(request: Request):
 
 @router.post("/evaluator")
 async def install(request: Request):
-    from v2_proxy import _check_admin, _forward
-    refused = _check_admin(request)
-    if refused is not None:
-        return refused
+    from v2_proxy import _forward             # the token (V2_ADMIN_TOKEN) is checked by main.py, as for every /v2 route
     if INSTALL_MODE == "real":
         return await _forward(request, "POST", "/evaluator", upload=True)
     too_large = _too_large(request)
@@ -397,6 +399,14 @@ async def evaluate(request: Request):
     too_large = _too_large(request)
     if too_large is not None:
         return too_large
+    import jobs
+    async with jobs.Admission(request.headers.get("x-cf-request-id")) as refused:   # like the real gateway
+        if refused is not None:
+            return refused
+        return await _evaluate(request)
+
+
+async def _evaluate(request: Request):
     try:
         form = await request.form()
     except Exception:

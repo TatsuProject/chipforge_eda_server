@@ -19,9 +19,13 @@ the gateway (rebuilt on every `make start`; the evaluator image is pinned) watch
        one: an older validator works on one design at a time, so an older one is a design it gave up on. (An
        evaluation with a deadline is bounded by it alone: a batch's designs may be sent hours apart.)
   A validator's current evaluation matches none of them: nothing legitimate is cancelled.
-- Cancelling uses the evaluator's own `cf-cancel` inside its container (through the Docker socket): the running
-  stage and its sandboxes are stopped, the request ends ERROR / EVALUATION_CANCELLED (never scored) and the next
-  evaluation starts.
+- Cancelling goes to the evaluator's loader over HTTP (POST /cancel/<id> on V2_SERVICE_URL, loader 2.0.6+, with
+  V2_ADMIN_TOKEN): it runs cf-cancel's own code, so the running stage and its sandboxes are stopped, the request
+  ends ERROR / EVALUATION_CANCELLED (never scored) and the next evaluation starts. The gateway no longer needs the
+  Docker socket (EDA server 1.0.8, pen test).
+- At most CF_V2_MAX_UNFINISHED_JOBS (4) evaluations may be unfinished: a new POST /v2/evaluate beyond that is refused
+  with 429 TOO_MANY_UNFINISHED_JOBS, so nobody can fill the queue with junk ahead of a validator's designs (a
+  request ID the evaluator already holds is not new and always goes through).
 - GET /v2/jobs lists the unfinished evaluations (phase, sent, started, deadline); POST /v2/cancel/<request_id>
   cancels one (validators call it when they give up); POST /v2/cancel-all cancels every one and cleans up the disk
   (the challenge server's kill switch, relayed by validators). When an evaluation started running is recorded, so a
@@ -34,7 +38,6 @@ import json
 import os
 import re
 import sqlite3
-import struct
 import math
 import time
 from pathlib import Path
@@ -181,8 +184,22 @@ class RealBackend:
             db.close()
         return [{"request_id": r[0], "phase": r[1], "created": float(r[2] or 0), "started": _num(r[3])} for r in rows]
 
+    def design_hash(self, rid: str) -> Optional[str]:
+        """sha256 of the design the loader holds under this request ID (its own record of the uploaded bytes)."""
+        db_path = _root() / "loader" / "http.sqlite"
+        if not db_path.is_file():
+            return None
+        db = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=10)
+        try:
+            row = db.execute("SELECT design_hash FROM jobs WHERE request_id=?", (rid,)).fetchone()
+        except sqlite3.OperationalError:
+            return None
+        finally:
+            db.close()
+        return row[0] if row and isinstance(row[0], str) else None
+
     async def cancel(self, rid: str, reason: str) -> dict:
-        return await docker_exec(["cf-cancel", "--reason", reason, "--", rid])
+        return await loader_cancel(rid, reason)
 
 
 _backend = None
@@ -196,60 +213,28 @@ def backend():
     return _backend
 
 
-DOCKER_SOCK = "/var/run/docker.sock"
-
-
-async def _docker(session: aiohttp.ClientSession, method: str, path: str, **kw):
-    async with session.request(method, "http://docker" + path, **kw) as r:
-        body = await r.read()
-        return r.status, body
-
-
-async def _evaluator_container(session) -> Optional[str]:
-    """The v2-evaluator container of this compose project (CF_V2_EVALUATOR_CONTAINER overrides)."""
-    name = os.environ.get("CF_V2_EVALUATOR_CONTAINER", "").strip()
-    if name:
-        return name
-    project = None
-    st, body = await _docker(session, "GET", f"/containers/{os.environ.get('HOSTNAME', '')}/json")
-    if st == 200:
-        project = (json.loads(body).get("Config", {}).get("Labels") or {}).get("com.docker.compose.project")
-    labels = ["com.docker.compose.service=v2-evaluator"] + ([f"com.docker.compose.project={project}"] if project else [])
-    st, body = await _docker(session, "GET", "/containers/json", params={"filters": json.dumps({"label": labels})})
-    if st != 200:
-        return None
-    found = json.loads(body)
-    return found[0]["Id"] if found else None
-
-
-def _demux(raw: bytes) -> str:
-    """Docker's multiplexed exec output (8-byte frame headers) -> text."""
-    out, i = [], 0
-    while i + 8 <= len(raw):
-        size = struct.unpack(">I", raw[i + 4:i + 8])[0]
-        out.append(raw[i + 8:i + 8 + size])
-        i += 8 + size
-    return (b"".join(out) if out else raw).decode(errors="replace")
-
-
-async def docker_exec(cmd: List[str], timeout: float = 600) -> dict:
-    """Run a command in the evaluator container. -> {exit, output}; exit None when Docker is unreachable."""
-    if not os.path.exists(DOCKER_SOCK):
-        return {"exit": None, "output": "the Docker socket is not mounted in the gateway"}
-    conn = aiohttp.UnixConnector(path=DOCKER_SOCK)
-    async with aiohttp.ClientSession(connector=conn, timeout=aiohttp.ClientTimeout(total=timeout)) as s:
-        cid = await _evaluator_container(s)
-        if not cid:
-            return {"exit": None, "output": "the v2-evaluator container was not found"}
-        st, body = await _docker(s, "POST", f"/containers/{cid}/exec",
-                                 json={"Cmd": cmd, "AttachStdout": True, "AttachStderr": True})
-        if st != 201:
-            return {"exit": None, "output": f"exec refused ({st}): {body[:200].decode(errors='replace')}"}
-        eid = json.loads(body)["Id"]
-        st, raw = await _docker(s, "POST", f"/exec/{eid}/start", json={"Detach": False, "Tty": False})
-        st2, info = await _docker(s, "GET", f"/exec/{eid}/json")
-        code = json.loads(info).get("ExitCode") if st2 == 200 else None
-        return {"exit": code, "output": _demux(raw)[-2000:]}
+async def loader_cancel(rid: str, reason: str, timeout: float = 660) -> dict:
+    """POST /cancel/<id> on the evaluator's loader (2.0.6+; it runs cf-cancel's own code in-process). -> {exit, output}
+    in cf-cancel's terms: 0 cancelled or already finished, 3 unknown there, 1 failed, None unreachable."""
+    base = os.environ.get("V2_SERVICE_URL", "").strip().rstrip("/")
+    if not base:
+        return {"exit": None, "output": "V2_SERVICE_URL is not set"}
+    headers = {"X-CF-Reason": reason.encode("ascii", "replace").decode()[:200], "Content-Length": "0"}
+    token = os.environ.get("V2_ADMIN_TOKEN", "")
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout)) as s:
+            async with s.post(f"{base}/cancel/{rid}", headers=headers) as r:
+                body = (await r.read()).decode(errors="replace")
+                status = r.status
+    except (aiohttp.ClientError, OSError, asyncio.TimeoutError) as e:
+        return {"exit": None, "output": f"the evaluator's loader is not reachable ({type(e).__name__})"}
+    if status == 200:
+        return {"exit": 0, "output": body[-2000:]}
+    if status == 404 and "Unknown request" in body:
+        return {"exit": 3, "output": body[-2000:]}
+    return {"exit": 1, "output": f"HTTP {status}: {body[-1800:]}"}
 
 
 # ------------------------------------------------------------------ the watchdog
@@ -335,21 +320,69 @@ def health() -> dict:
 
 
 # ------------------------------------------------------------------ routes (same in mock mode)
-def _refused(request: Request):
-    """With V2_ADMIN_TOKEN set (as for installs), listing and cancelling need `Authorization: Bearer <token>`: the
-    list names the designs being evaluated, and a cancel stops one. Validators send EDA_ADMIN_TOKEN."""
-    import secrets
-    tok = os.environ.get("V2_ADMIN_TOKEN", "")
-    if tok and not secrets.compare_digest(request.headers.get("authorization", ""), "Bearer " + tok):
-        return JSONResponse({"error": "ADMIN_TOKEN_REQUIRED", "message": "This needs the admin token."}, status_code=401)
-    return None
+# Every /v2/* route but /v2/health needs V2_ADMIN_TOKEN when it is set: main.py's middleware checks it.
+def max_unfinished() -> int:
+    try:
+        return max(1, int(os.environ.get("CF_V2_MAX_UNFINISHED_JOBS") or 4))
+    except ValueError:
+        return 4
+
+
+_uploads_in_flight = 0
+
+
+class Admission:
+    """POST /v2/evaluate: refused with 429 when CF_V2_MAX_UNFINISHED_JOBS evaluations are already unfinished (uploads
+    still on their way count too). A request ID the evaluator already holds is let through (a validator re-sending
+    its own request after a restart). Use as `async with Admission(rid) as refused: if refused: return refused`."""
+
+    def __init__(self, rid: Optional[str]):
+        self.rid, self.counted = rid, False
+
+    async def __aenter__(self):
+        global _uploads_in_flight
+        try:
+            unfinished = await asyncio.to_thread(backend().unfinished)
+        except Exception as e:                       # cannot tell: let it through, as before this check
+            print(f"[jobs] could not count unfinished evaluations: {type(e).__name__}", flush=True)
+            unfinished = []
+        ids = {j["request_id"] for j in unfinished}
+        if self.rid and self.rid in ids:
+            return None
+        cap = max_unfinished()
+        if len(ids) + _uploads_in_flight >= cap:
+            print(f"[jobs] refused a new evaluation: {len(ids)} unfinished + {_uploads_in_flight} arriving "
+                  f"(CF_V2_MAX_UNFINISHED_JOBS={cap})", flush=True)
+            return JSONResponse({"error": {"code": "TOO_MANY_UNFINISHED_JOBS",
+                                           "message": f"This EDA server already has {len(ids) + _uploads_in_flight} "
+                                                      f"unfinished evaluations (at most {cap}). Retry once one has "
+                                                      "finished, or cancel abandoned ones (POST /v2/cancel/<id>).",
+                                           "retryable": True}},
+                                status_code=429, headers={"Retry-After": "60", "Cache-Control": "no-store"})
+        _uploads_in_flight += 1
+        self.counted = True
+        return None
+
+    async def __aexit__(self, *exc):
+        global _uploads_in_flight
+        if self.counted:
+            _uploads_in_flight -= 1
+        return False
+
+
+async def design_hash(rid: str) -> Optional[str]:
+    """sha256 of the design held under a request ID (X-CF-Design-Sha256 on /v2/evaluate and /v2/status), so a
+    validator can check that a result is for the bytes it sent. None when unknown."""
+    if not ID.match(rid or ""):
+        return None
+    try:
+        return await asyncio.to_thread(backend().design_hash, rid)
+    except Exception:
+        return None
 
 
 @router.get("/jobs")
 async def list_jobs(request: Request):
-    refused = _refused(request)
-    if refused:
-        return refused
     jobs = await asyncio.to_thread(backend().unfinished)
     st = store()
     return {"jobs": [view(j, st.data.get(j["request_id"], {})) for j in jobs], "watchdog": health()}
@@ -357,9 +390,6 @@ async def list_jobs(request: Request):
 
 @router.post("/cancel/{request_id}")
 async def cancel_route(request_id: str, request: Request):
-    refused = _refused(request)
-    if refused:
-        return refused
     if not ID.match(request_id):
         return JSONResponse({"error": "NOT_FOUND", "message": "Unknown request id."}, status_code=404)
     reason = (request.headers.get("X-CF-Reason") or "the validator gave up on it")[:150]
@@ -372,9 +402,6 @@ async def cancel_route(request_id: str, request: Request):
 async def cancel_all(request: Request):
     """Kill switch (the challenge server's KILL_EVALUATIONS, relayed by validators 1.0.8+): cancel every unfinished
     evaluation now, then clean up the disk (old evaluator versions, housekeeping.py)."""
-    refused = _refused(request)
-    if refused:
-        return refused
     reason = (request.headers.get("X-CF-Reason") or "kill switch: every evaluation stopped")[:150]
     async with lock:
         unfinished = await asyncio.to_thread(backend().unfinished)

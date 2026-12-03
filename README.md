@@ -35,6 +35,7 @@ Edit `.env`:
 | `CF_V2_ROOT` | `/var/lib/chipforge-v2` (data directory on the SSD: evaluator installs need 100 GiB free; old evaluator versions are deleted automatically) |
 | `CF_V2_SECRETS` | `/var/lib/chipforge-v2-secrets` |
 | `CF_V2_EVALUATOR_ZIP` | absolute path of the evaluator zip, with its `.sshsig` next to it. Optional: leave empty if your validator neuron installs the evaluator |
+| `V2_ADMIN_TOKEN` | validators: a token, from `openssl rand -hex 32`; the **same value** goes in the validator's `.env` as `EDA_ADMIN_TOKEN` (neuron 1.0.12+). Every `/v2/*` request but `GET /v2/health` then needs `Authorization: Bearer <token>`. Empty = open to anyone who can reach port 8080 (`make start` and the gateway's log warn) |
 
 Everything else is preset. `CF_V2_EVALUATOR_PUBLIC_KEY` holds the subnet owner's public key: the server installs
 only evaluators signed with the matching private key.
@@ -66,14 +67,20 @@ different image, and every evaluation would end `INCOMPLETE` (`VALIDATOR_ENVIRON
 ## Validators
 
 Your validator neuron talks to `http://localhost:8080`. For each submission it sends the design zip, `mode=T2`,
-the submission's `chain_commit` and the evaluator's sha256, then reads the result:
+the submission's `chain_commit` and the evaluator's sha256, then reads the result (with `V2_ADMIN_TOKEN` set, every
+request but `/v2/health` carries `-H "Authorization: Bearer $TOKEN"`; the neuron sends its `EDA_ADMIN_TOKEN`):
 
 ```sh
-curl -sS -F design_zip=@design.zip -F mode=T2 -F request_id=<unique id> -F submitter=<miner hotkey> \
-     -F evaluator_sha256=<sha256> --form-string "chain_commit=$(cat chain_commit.json)" \
+curl -sS -H "Authorization: Bearer $TOKEN" -F design_zip=@design.zip -F mode=T2 -F request_id=<unique id> \
+     -F submitter=<miner hotkey> -F evaluator_sha256=<sha256> --form-string "chain_commit=$(cat chain_commit.json)" \
      http://localhost:8080/v2/evaluate                    # HTTP 202: accepted
-curl -sS http://localhost:8080/v2/status/<unique id>      # HTTP 202 while running, 200 with the result
+curl -sS -H "Authorization: Bearer $TOKEN" http://localhost:8080/v2/status/<unique id>   # 202 running, 200 result
 ```
+
+Responses to `/v2/evaluate` and `/v2/status` name the sha256 of the design held under that request ID
+(`X-CF-Design-Sha256`); the neuron (1.0.12+) reports no result for a design it did not send. At most
+`CF_V2_MAX_UNFINISHED_JOBS` (4) evaluations may be unfinished: a new one beyond that gets HTTP 429
+`TOO_MANY_UNFINISHED_JOBS` (a request ID already held is not new and is always answered).
 
 A full evaluation takes about 3 hours on the minimum machine; the server runs one at a time and queues the rest.
 The integration guide distributed with each release explains the neuron, the challenge server and `chain_commit`
@@ -97,6 +104,8 @@ curl -sS -F design_zip=@design.zip -F mode=T2 -F request_id=test-1 -F evaluator_
 curl -sS http://localhost:8080/v2/status/test-1
 ```
 
+If you set `V2_ADMIN_TOKEN` in `.env`, add `-H "Authorization: Bearer <token>"` to both commands.
+
 Your local hidden tests differ from the validators': validators draw them from the block at which your
 submission was received and a public random value published after it, which nobody can know in advance. A design
 that passes locally passes on any draw only if it is correct in general, which is what the evaluation checks.
@@ -110,8 +119,11 @@ git pull && make start
 To update only the gateway (this repository's code; most updates) without stopping an evaluation in progress:
 
 ```sh
-git pull && docker compose up -d --build eda-gateway
+git pull && docker compose up -d --build --no-deps eda-gateway
 ```
+
+(`--no-deps`: compose would otherwise also recreate the evaluator when its settings changed, stopping the
+evaluation in progress; the next `make start` applies those.)
 
 For a new evaluator, point `CF_V2_EVALUATOR_ZIP` at it and run `make start` (validator neurons install new
 evaluators automatically). A server that ran Quest 1 is replaced in place by the same commands (same port 8080);
@@ -119,7 +131,7 @@ the old `chipforge_eda_server-verilator-api` and `chipforge_eda_server-openlane-
 
 ## Version and disk housekeeping
 
-- **EDA server version:** `gateway/VERSION` (now `1.0.4`) is the version of this code. Bump it one point with
+- **EDA server version:** `gateway/VERSION` (now `1.0.8`) is the version of this code. Bump it one point with
   every change to `main`. It is reported as `eda_version` in `GET /health` and `GET /v2/health`; validators send
   it to the challenge server and the website shows it on the validator's card.
 - **Old evaluator versions are deleted** by the gateway (`gateway/housekeeping.py`; it mounts the data root
@@ -138,8 +150,8 @@ the old `chipforge_eda_server-verilator-api` and `chipforge_eda_server-openlane-
   whose deadline passed (the challenge server's evaluation window decides it; only a nonsense deadline is bounded,
   at 24 h, `CF_V2_MAX_DEADLINE_SECONDS`), one with no deadline older than 7 h 40 min (`CF_V2_MAX_JOB_SECONDS`), or one sent more
   than 15 min before a newer one (`CF_V2_ABANDONED_GAP_SECONDS`): a validator works on one design at a time. A
-  validator's current evaluation matches none of these. Cancelling uses the evaluator's own `cf-cancel` (the
-  gateway mounts the Docker socket for it). `GET /v2/jobs` lists unfinished evaluations, `POST
+  validator's current evaluation matches none of these. Cancelling uses the evaluator's own `cf-cancel` code, through
+  the loader's HTTP `POST /cancel/<id>` (1.0.8+; before, the gateway ran it through the Docker socket). `GET /v2/jobs` lists unfinished evaluations, `POST
   /v2/cancel/<request_id>` cancels one, `GET /v2/health` shows `watchdog`. `CF_V2_WATCHDOG=0` turns the automatic
   cancelling off.
 - **A finished evaluation's files are deleted** (since 1.0.3). The evaluator keeps each design's working folders
@@ -153,15 +165,16 @@ the old `chipforge_eda_server-verilator-api` and `chipforge_eda_server-openlane-
 
 ## Security
 
-- Port 8080 runs submitted code and has no API key. It is bound to `127.0.0.1` by default; never expose it to the
-  internet. If the neuron runs on another machine, set `EDA_BIND_ADDRESS=0.0.0.0` and allow port 8080 only from
-  that machine's IP.
-- The evaluator container is privileged and controls Docker, and the gateway uses the Docker socket to run
-  `cf-cancel` in it: whoever controls the gateway controls the machine, so use a dedicated machine and keep port
-  8080 local.
-- `POST /v2/cancel` and `GET /v2/jobs` (like `POST /v2/evaluate`) have no API key unless you set
-  `V2_ADMIN_TOKEN`: then they need `Authorization: Bearer <token>` (validators send `EDA_ADMIN_TOKEN`). Set it
-  whenever port 8080 is reachable from another machine (`EDA_BIND_ADDRESS=0.0.0.0`).
+- Port 8080 runs submitted code. Set `V2_ADMIN_TOKEN` (`openssl rand -hex 32`; validators put the same value in
+  `EDA_ADMIN_TOKEN`): every `/v2/*` route but `GET /v2/health` then needs `Authorization: Bearer <token>`
+  (evaluate, status, jobs, cancel, cancel-all, evaluator installs and their state). Without it anyone who can
+  reach the port can queue jobs, read results and cancel evaluations; `make start` and the gateway's log warn.
+- It is bound to `127.0.0.1` by default; never expose it to the internet. If the neuron runs on another machine,
+  set `EDA_BIND_ADDRESS=0.0.0.0` and allow port 8080 only from that machine's IP.
+- The evaluator container is privileged and controls Docker (it starts the tool boxes): use a dedicated machine.
+  The gateway has no Docker socket (1.0.8+): it cancels through the evaluator's own HTTP `/cancel` (with the token).
+- At most `CF_V2_MAX_UNFINISHED_JOBS` (default 4) evaluations may be unfinished; a new one beyond that is refused
+  with HTTP 429, so junk jobs cannot hold up a validator's designs for long.
 - Designs are compiled, simulated and analysed in containers with no network access.
 - Every download (evaluator assets, Gate B images, the drand random value) is checked against a pinned
   fingerprint or signature, so a proxy or relay cannot change any data.
@@ -191,7 +204,7 @@ the old `chipforge_eda_server-verilator-api` and `chipforge_eda_server-openlane-
 
 Optional settings in `.env.example`: `CF_CPUS` and `CF_MEMORY` (limit a shared machine; never changes scores),
 `CF_GATEB_CACHE` and `CF_GATEB_MIRROR` (Gate B image cache location), `CF_DRAND_RELAYS` (randomness relays),
-`V2_ADMIN_TOKEN` (protects `POST /v2/evaluator`).
+`V2_ADMIN_TOKEN` (protects every `/v2/*` route but `/v2/health`), `CF_V2_MAX_UNFINISHED_JOBS` (4).
 
 Outbound HTTPS is used for: Docker Hub (images), the drand relays `api.drand.sh`, `api2.drand.sh`,
 `api3.drand.sh`, `drand.cloudflare.com` (one small request per evaluation), the Gate B image origin
@@ -320,8 +333,8 @@ Re-read for every evaluation and every install (no restart). Defaults in bracket
 
 Environment of the mock container (docker-compose.mock.yml): `EDA_MOCK_FILE` (the file above, enables mock
 mode), `EDA_MOCK_INSTALL` (`simulated`, or `real` for hybrid), `EDA_MOCK_EVALUATOR_SHA256` (the evaluator
-that counts as installed from the start, default `000...0001`), `V2_ADMIN_TOKEN` (if set, installs need
-`Authorization: Bearer <token>`; the validator sends `EDA_ADMIN_TOKEN`), `EDA_MOCK_MAX_UPLOAD_MB` (largest
+that counts as installed from the start, default `000...0001`), `V2_ADMIN_TOKEN` (if set, every `/v2/*` request
+but `/v2/health` needs `Authorization: Bearer <token>`; the validator sends `EDA_ADMIN_TOKEN`), `EDA_MOCK_MAX_UPLOAD_MB` (largest
 design or evaluator upload, default 300; uploads need a Content-Length). The mock remembers the last 20
 simulated installs and 5000 jobs.
 

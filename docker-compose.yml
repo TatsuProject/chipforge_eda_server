@@ -26,14 +26,14 @@ services:
     depends_on:
       - v2-evaluator
     # The evaluator's data root (same path): the gateway reports its free disk and deletes old evaluator
-    # versions there (gateway/housekeeping.py).
+    # versions there (gateway/housekeeping.py). No Docker socket: cancels go to the loader over HTTP (jobs.py).
     volumes:
       - ${CF_V2_ROOT:-/var/lib/chipforge-v2}:${CF_V2_ROOT:-/var/lib/chipforge-v2}
-      # to cancel abandoned evaluations with the evaluator's own cf-cancel (gateway/jobs.py); the port stays local
-      - /var/run/docker.sock:/var/run/docker.sock
     environment:
       - V2_SERVICE_URL=${V2_SERVICE_URL:-http://v2-evaluator:18080}
+      # Every /v2/* route but /v2/health needs it when set (validators: EDA_ADMIN_TOKEN, the same value)
       - V2_ADMIN_TOKEN=${V2_ADMIN_TOKEN:-}
+      - CF_V2_MAX_UNFINISHED_JOBS=${CF_V2_MAX_UNFINISHED_JOBS:-4}
       - CF_V2_ROOT=${CF_V2_ROOT:-/var/lib/chipforge-v2}
       - CF_V2_PRUNE_SECONDS=${CF_V2_PRUNE_SECONDS:-600}
       - CF_V2_KEEP_OLD_EVALUATORS=${CF_V2_KEEP_OLD_EVALUATORS:-}
@@ -112,6 +112,9 @@ services:
     environment:
       - CF_V2_ROOT=${CF_V2_ROOT:-/var/lib/chipforge-v2}
       - CF_EVALUATOR_SALT_FILE=/run/cf-secrets/evaluator-salt.bin
+      # The loader's own admin routes (/jobs, /cancel) need it too when set; the gateway sends it. The loader removes
+      # it from the evaluator's environment (loader/install.py).
+      - V2_ADMIN_TOKEN=${V2_ADMIN_TOKEN:-}
       # The loader follows each request's deadline (the challenge server's evaluation window), bounded at this many
       # seconds after acceptance. Its own default (27600) would cut a longer window short; requests without a
       # deadline are cancelled by the gateway's watchdog (CF_V2_MAX_JOB_SECONDS) instead.

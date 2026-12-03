@@ -13,12 +13,14 @@ images:
 # the server, then install the evaluator named in .env (CF_V2_EVALUATOR_ZIP) and wait until it is ready. Never
 # builds the 4 pinned images. This is the one command validators run (after git pull).
 start:
+	@bash ./check_token.sh
 	python3 -B configure-memory.py
 	bash ./pull_images.sh
 	docker compose build eda-gateway
 	docker compose up -d --no-build --remove-orphans
 	@echo "Gateway: http://localhost:8080  (v2 routes under /v2/*)"
 	bash ./install_evaluator.sh
+	@bash ./check_token.sh
 
 # Install the evaluator named by CF_V2_EVALUATOR_ZIP in .env and wait until it is ready (also part of make start).
 evaluator:

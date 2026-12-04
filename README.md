@@ -131,7 +131,7 @@ the old `chipforge_eda_server-verilator-api` and `chipforge_eda_server-openlane-
 
 ## Version and disk housekeeping
 
-- **EDA server version:** `gateway/VERSION` (now `1.0.9`) is the version of this code. Bump it one point with
+- **EDA server version:** `gateway/VERSION` (now `1.0.10`) is the version of this code. Bump it one point with
   every change to `main`. It is reported as `eda_version` in `GET /health` and `GET /v2/health`; validators send
   it to the challenge server and the website shows it on the validator's card.
 - **Old evaluator versions are deleted** by the gateway (`gateway/housekeeping.py`; it mounts the data root
@@ -202,7 +202,8 @@ the old `chipforge_eda_server-verilator-api` and `chipforge_eda_server-openlane-
 | `make ps` | list services (`cf-compiler`, `cf-rtl`, `cf-sta` showing `Exited (0)` is normal) |
 | `make down` | stop the server |
 
-Optional settings in `.env.example`: `CF_PHYSICAL_SERIAL=1` (1.0.9+: runs the evaluator's physical steps one at a time; same scores, slower; set it if Quest 3 evaluations end INCOMPLETE, then recreate the evaluator with no job running). Optional settings in `.env.example`: `CF_CPUS` and `CF_MEMORY` (limit a shared machine; never changes scores),
+Optional settings in `.env.example`: `CF_PHYSICAL_SERIAL` (the evaluator's physical steps run one at a time, the
+default from 1.0.10: same scores, slower, no INCOMPLETE Quest 3 runs on busy machines; `0` runs them in parallel), `CF_CPUS` and `CF_MEMORY` (limit a shared machine; never changes scores),
 `CF_GATEB_CACHE` and `CF_GATEB_MIRROR` (Gate B image cache location), `CF_DRAND_RELAYS` (randomness relays),
 `V2_ADMIN_TOKEN` (protects every `/v2/*` route but `/v2/health`), `CF_V2_MAX_UNFINISHED_JOBS` (4).
 

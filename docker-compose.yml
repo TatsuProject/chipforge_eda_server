@@ -129,8 +129,9 @@ services:
       # deprecated count, used only when nothing else sets cpus.
       - CF_CPUS=${CF_CPUS:-}
       - CF_MEMORY=${CF_MEMORY:-}
-      # Physical stage one step at a time (same scores, slower). Stopgap for Quest 3 INCOMPLETE runs on busy validators.
-      - CF_PHYSICAL_SERIAL=${CF_PHYSICAL_SERIAL:-}
+      # Physical stage one step at a time (same scores, slower): on by default (1.0.10) so all validators run
+      # Quest 3 the same way; empty = 1. Set CF_PHYSICAL_SERIAL=0 in .env to run the steps in parallel.
+      - CF_PHYSICAL_SERIAL=${CF_PHYSICAL_SERIAL:-1}
       # Evaluator config file: {"resources": {"cpus": .., "memory": ..}, "waits": {..}}. Empty =
       # $CF_V2_ROOT/evaluator.json if it exists (all defaults otherwise). A path must be inside the
       # container, e.g. under CF_V2_ROOT. The loader runs the installed evaluator's own check on it at start-up.
